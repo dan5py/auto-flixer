@@ -7,6 +7,9 @@ import {
   extractConfirmationLinks,
   getElapsedSecondsSinceEmailDate,
   LOCAL_HOST_ALLOWLIST,
+  classifyPage,
+  redactUrl,
+  toSnippet,
 } from "./index";
 
 describe("isAllowedSender", () => {
@@ -195,6 +198,13 @@ describe("extractConfirmationLinks", () => {
     ]);
   });
 
+  test("decodes HTML-encoded ampersands between parameters", () => {
+    const html = `<a href="https://www.netflix.com/account/update-primary-location?nftoken=abc&amp;g=1&#38;lnktrk=EVO">Confirm</a>`;
+    expect(extractConfirmationLinks(html)).toEqual([
+      "https://www.netflix.com/account/update-primary-location?nftoken=abc&g=1&lnktrk=EVO",
+    ]);
+  });
+
   test("can be called multiple times without state leaking", () => {
     const html = `<a href="https://netflix.com/account/update-primary-location?t=1">A</a>`;
     const first = extractConfirmationLinks(html);
@@ -241,5 +251,53 @@ describe("getElapsedSecondsSinceEmailDate", () => {
     expect(
       getElapsedSecondsSinceEmailDate("not-a-date", Date.now()),
     ).toBeNull();
+  });
+});
+
+describe("classifyPage", () => {
+  const base = {
+    url: "https://www.netflix.com/account/update-primary-location",
+    status: 200,
+    hasConfirmButton: false,
+    hasInvalidToken: false,
+    hasLoginForm: false,
+  };
+
+  test("recognises the known elements", () => {
+    expect(classifyPage({ ...base, hasConfirmButton: true })).toBe("confirm");
+    expect(classifyPage({ ...base, hasInvalidToken: true })).toBe(
+      "invalid-token",
+    );
+    expect(classifyPage({ ...base, hasLoginForm: true })).toBe("login");
+  });
+
+  test("recognises login redirects with and without a locale", () => {
+    for (const path of ["/login", "/sk/login", "/sk-en/login"]) {
+      expect(
+        classifyPage({ ...base, url: `https://www.netflix.com${path}?next=x` }),
+      ).toBe("login");
+    }
+  });
+
+  test("separates blocks, other HTTP errors and unknown pages", () => {
+    expect(classifyPage({ ...base, status: 403 })).toBe("blocked");
+    expect(classifyPage({ ...base, status: 500 })).toBe("http-error");
+    expect(classifyPage(base)).toBe("unknown");
+    expect(classifyPage({ ...base, url: "about:blank", status: null })).toBe(
+      "unknown",
+    );
+  });
+});
+
+describe("log redaction", () => {
+  test("redactUrl hides parameter values and fragments", () => {
+    expect(
+      redactUrl("https://www.netflix.com/login?nftoken=secret&g=1#secret"),
+    ).toBe("https://www.netflix.com/login?nftoken=***&g=***");
+  });
+
+  test("toSnippet hides emails, collapses whitespace and truncates", () => {
+    expect(toSnippet("Hi\n\n me@example.com  there")).toBe("Hi ***@*** there");
+    expect(toSnippet("a".repeat(5000)).length).toBe(600);
   });
 });
