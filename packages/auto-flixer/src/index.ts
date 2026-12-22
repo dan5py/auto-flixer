@@ -1,5 +1,10 @@
 import PostalMime, { addressParser } from "postal-mime";
-import type { Browser, BrowserWorker, Page } from "@cloudflare/puppeteer";
+import type {
+  Browser,
+  BrowserWorker,
+  HTTPRequest,
+  Page,
+} from "@cloudflare/puppeteer";
 import puppeteer from "@cloudflare/puppeteer";
 
 const NETFLIX_SENDER_PATTERN = /^(.*\.)?netflix\.com$/i;
@@ -18,9 +23,11 @@ const LINK_HREF_REGEX = /href=["']([^"']+)["']/gi;
 const PAGE_READY_TIMEOUT_MS = 30_000;
 const DIAGNOSTICS_TIMEOUT_MS = 5000;
 const BODY_SNIPPET_LENGTH = 600;
-const CLICK_ATTEMPTS = 4;
-/** How long to wait for the button to disappear after each click. */
-const CLICK_REACTION_TIMEOUT_MS = 5000;
+/** Overall budget for clicking and getting an answer. */
+const CONFIRM_TIMEOUT_MS = 30_000;
+/** Click again only after this long with no reaction and no request running. */
+const CLICK_RETRY_AFTER_MS = 5000;
+const CLICK_POLL_MS = 250;
 
 export interface Env {
   BROWSER: BrowserWorker;
@@ -263,20 +270,49 @@ async function closeBrowser(browser: Promise<Browser>): Promise<void> {
   }
 }
 
+/** Requests that may carry the confirmation: page navigations and non-GET calls. */
+function trackSubmissions(page: Page): Set<HTTPRequest> {
+  const pending = new Set<HTTPRequest>();
+  page.on("request", (request) => {
+    const isPageNavigation =
+      request.isNavigationRequest() && request.frame() === page.mainFrame();
+    if (isPageNavigation || request.method() !== "GET") {
+      pending.add(request);
+    }
+  });
+  page.on("requestfinished", (request) => pending.delete(request));
+  page.on("requestfailed", (request) => pending.delete(request));
+  return pending;
+}
+
+/** Returns null when the page is navigating and cannot tell. */
+async function isConfirmButtonVisible(page: Page): Promise<boolean | null> {
+  try {
+    const button = await page.$(NETFLIX_CONFIRM_SELECTOR);
+    return button !== null && (await button.isVisible());
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The button can be visible before the page's scripts handle clicks, so click
- * again while it is still there. Returns once it is gone after a delivered
+ * again if nothing happens. Never while a request is running: a second submit
+ * would abort the first one. Returns once the button is gone after a delivered
  * click, which also keeps the browser open until the request has been answered.
  */
 async function clickUntilGone(page: Page): Promise<void> {
+  const pending = trackSubmissions(page);
+  const deadline = Date.now() + CONFIRM_TIMEOUT_MS;
   let lastError: unknown;
   let clicked = false;
-  for (let attempt = 1; attempt <= CLICK_ATTEMPTS; attempt++) {
+
+  while (Date.now() < deadline) {
     try {
       // Looked up every time: a re-render replaces the element.
       const button = await page.waitForSelector(NETFLIX_CONFIRM_SELECTOR, {
         visible: true,
-        timeout: CLICK_REACTION_TIMEOUT_MS,
+        timeout: CLICK_RETRY_AFTER_MS,
       });
       if (button) {
         await button.click();
@@ -287,23 +323,38 @@ async function clickUntilGone(page: Page): Promise<void> {
     }
     // A hidden button also counts as gone, so that proves nothing before a click.
     if (!clicked) {
+      await sleep(CLICK_POLL_MS);
       continue;
     }
-    try {
-      await page.waitForSelector(NETFLIX_CONFIRM_SELECTOR, {
-        hidden: true,
-        timeout: CLICK_REACTION_TIMEOUT_MS,
-      });
-      return;
-    } catch (error) {
-      lastError = error;
+
+    let idleSince = Date.now();
+    while (
+      Date.now() < deadline &&
+      Date.now() - idleSince < CLICK_RETRY_AFTER_MS
+    ) {
+      await sleep(CLICK_POLL_MS);
+      // Read first: the check below can block until a navigation finishes.
+      const wasBusy = pending.size > 0;
+      const visible = await isConfirmButtonVisible(page);
+      if (visible === false) {
+        return;
+      }
+      if (visible === null || wasBusy || pending.size > 0) {
+        idleSince = Date.now();
+      }
     }
   }
+
+  if (!clicked) {
+    throw new Error(`Confirm button could not be clicked (${lastError})`);
+  }
   throw new Error(
-    clicked
-      ? `Confirm button still on the page after ${CLICK_ATTEMPTS} attempts, the confirmation may not have gone through (${lastError})`
-      : `Confirm button could not be clicked (${lastError})`,
+    `Confirm button still on the page ${CONFIRM_TIMEOUT_MS / 1000}s after the first click, the confirmation may not have gone through (${pending.size} requests still running)`,
   );
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 async function clickConfirmLink(
