@@ -265,18 +265,29 @@ async function closeBrowser(browser: Promise<Browser>): Promise<void> {
 
 /**
  * The button can be visible before the page's scripts handle clicks, so click
- * again while it is still there. Returns once it is gone, which also keeps the
- * browser open until the confirm request has been answered.
+ * again while it is still there. Returns once it is gone after a delivered
+ * click, which also keeps the browser open until the request has been answered.
  */
 async function clickUntilGone(page: Page): Promise<void> {
   let lastError: unknown;
+  let clicked = false;
   for (let attempt = 1; attempt <= CLICK_ATTEMPTS; attempt++) {
     try {
       // Looked up every time: a re-render replaces the element.
-      const button = await page.$(NETFLIX_CONFIRM_SELECTOR);
-      await button?.click();
+      const button = await page.waitForSelector(NETFLIX_CONFIRM_SELECTOR, {
+        visible: true,
+        timeout: CLICK_REACTION_TIMEOUT_MS,
+      });
+      if (button) {
+        await button.click();
+        clicked = true;
+      }
     } catch (error) {
       lastError = error;
+    }
+    // A hidden button also counts as gone, so that proves nothing before a click.
+    if (!clicked) {
+      continue;
     }
     try {
       await page.waitForSelector(NETFLIX_CONFIRM_SELECTOR, {
@@ -289,7 +300,9 @@ async function clickUntilGone(page: Page): Promise<void> {
     }
   }
   throw new Error(
-    `Confirm button still on the page after ${CLICK_ATTEMPTS} clicks, the confirmation may not have gone through (${lastError})`,
+    clicked
+      ? `Confirm button still on the page after ${CLICK_ATTEMPTS} attempts, the confirmation may not have gone through (${lastError})`
+      : `Confirm button could not be clicked (${lastError})`,
   );
 }
 
@@ -323,7 +336,7 @@ async function clickConfirmLink(
     const element = await page.waitForSelector(
       `${NETFLIX_CONFIRM_SELECTOR}, ${INVALID_TOKEN_SELECTOR}, ${LOGIN_SELECTOR}`,
       // A timeout of 0 would mean "wait forever".
-      { timeout: Math.max(1, deadline - Date.now()) },
+      { visible: true, timeout: Math.max(1, deadline - Date.now()) },
     );
     if (!element) {
       throw new Error("Confirmation page did not render");
