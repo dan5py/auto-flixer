@@ -47,7 +47,7 @@ Wrangler will prompt for the destination email address value.
 
 The Worker currently uses:
 
-- Confirm button: `button[data-uia="set-primary-location-action"]`
+- Confirm button: `button[data-uia="update-household-confirm-cta"]` (current page) or `button[data-uia="set-primary-location-action"]` (older page)
 - Invalid token marker: `div[data-uia="upl-invalid-token"]`
 
 If Netflix changes their markup, update `NETFLIX_CONFIRM_SELECTOR` / `INVALID_TOKEN_SELECTOR` in `packages/auto-flixer/src/index.ts`.
